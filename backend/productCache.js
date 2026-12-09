@@ -1,5 +1,6 @@
 import { getAllProducts, getColors, getModels, getProductStock, getShades } from './promobox.js';
-import { classify, getTree, getUnmappedCombos, resetUnmappedCombos } from './categoryTree.js';
+import { classify, getNode, getTree, getUnmappedCombos, resetUnmappedCombos } from './categoryTree.js';
+import { getCustomProducts } from './customProducts.js';
 
 const LANGS = ['sr', 'en'];
 const REFRESH_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
@@ -11,6 +12,17 @@ let cachedShades = { sr: [], en: [] };
 let cachedCategoryTree = [];
 let cachedStockByProduct = new Map();
 let lastRefreshedAt = null;
+
+// Promobox-only data, set by refreshProducts() below and kept separate from
+// the cached* state above - rebuildCatalog() folds locally-added custom
+// products (see customProducts.js) into that cached* state on top of
+// whatever's here, so a custom product survives every 10-minute Promobox
+// refresh instead of being wiped by it, and adding/editing one can refresh
+// the public catalog immediately without waiting for Promobox at all.
+let promoboxProducts = { sr: [], en: [] };
+let promoboxGroupedProducts = { sr: [], en: [] };
+let promoboxShades = { sr: [], en: [] };
+let promoboxStockByProduct = new Map();
 
 // Prices are shown at Promobox's own original rate, no markup - this only
 // ever strips Price2 (Promobox's internal/wholesale price), which must
@@ -144,7 +156,11 @@ const SORTERS = {
   stock_desc: (a, b) => b.stockQty - a.stockQty,
 };
 
-function applyBaseFilters(products, { nodeId, q, minPrice, maxPrice, inStock, packageSize } = {}) {
+function applyBaseFilters(products, { nodeId, q, minPrice, maxPrice, inStock, packageSize, excludeCustom } = {}) {
+  if (excludeCustom) {
+    products = products.filter((p) => !p.custom);
+  }
+
   if (nodeId) {
     const nodePath = nodeId.split('/');
     products = products.filter((p) => nodePath.every((segment, i) => p.categoryPath[i] === segment));
@@ -176,8 +192,8 @@ function applyBaseFilters(products, { nodeId, q, minPrice, maxPrice, inStock, pa
   return products;
 }
 
-export function getGroupedProducts({ lang = 'sr', nodeId, q, minPrice, maxPrice, inStock, packageSize, sort } = {}) {
-  const products = applyBaseFilters(cachedGroupedProducts[lang], { nodeId, q, minPrice, maxPrice, inStock, packageSize });
+export function getGroupedProducts({ lang = 'sr', nodeId, q, minPrice, maxPrice, inStock, packageSize, sort, excludeCustom } = {}) {
+  const products = applyBaseFilters(cachedGroupedProducts[lang], { nodeId, q, minPrice, maxPrice, inStock, packageSize, excludeCustom });
 
   const sorter = SORTERS[sort] || SORTERS.date_desc;
   return [...products].sort(sorter);
@@ -227,7 +243,7 @@ export function getDiverseNewest({ lang = 'sr', limit = 16 } = {}) {
 
   const perCategory = Math.max(1, Math.ceil(limit / mains.length));
   const byCategory = mains.map((main) => {
-    const products = applyBaseFilters(cachedGroupedProducts[lang], { nodeId: main.id, inStock: true });
+    const products = applyBaseFilters(cachedGroupedProducts[lang], { nodeId: main.id, inStock: true, excludeCustom: true });
     return [...products].sort(SORTERS.date_desc).slice(0, perCategory);
   });
 
@@ -254,7 +270,7 @@ function shuffled(list) {
 // the whole catalogue, split into rows. No categories are involved, and the
 // selection is reshuffled on every request, so the rows change on every visit.
 export function getRandomRows({ lang = 'sr', rows = 5, perRow = 15 } = {}) {
-  const pool = shuffled(applyBaseFilters(cachedGroupedProducts[lang], { inStock: true }));
+  const pool = shuffled(applyBaseFilters(cachedGroupedProducts[lang], { inStock: true, excludeCustom: true }));
   const result = [];
   for (let i = 0; i < rows; i++) {
     const items = pool.slice(i * perRow, (i + 1) * perRow);
@@ -352,6 +368,114 @@ export function getStockQty(id) {
   return cachedStockByProduct.get(id) || 0;
 }
 
+function customProductImageUrl(filename) {
+  const base = process.env.PUBLIC_BACKEND_URL || 'http://localhost:3001';
+  return `${base}/uploads/custom-products/${filename}`;
+}
+
+// One SKU-shaped row per color variant, plus a matching shade-codebook entry
+// (Id/Name/HtmlColor, same shape Promobox's own /api/Shade returns) - merged
+// into cachedShades below so the existing getShadeInfo()-based color name/
+// swatch lookup in server.js's /api/products/:id route picks a custom
+// product's colors up with no special-casing needed there at all.
+function customProductToRows(product, lang) {
+  const rows = [];
+  const shades = [];
+  for (const color of product.colors) {
+    const id = `${product.id}-${color.id}`;
+    rows.push({
+      Id: id,
+      Model: product.model,
+      Name: product.model,
+      Price: product.price,
+      Weight: product.weight || 0,
+      Color: color.id,
+      Shade: color.id,
+      CommercialPackage: 1,
+      Created: product.createdAt,
+    });
+    shades.push({ Id: color.id, Name: color.name[lang] || color.name.sr, HtmlColor: color.hex });
+  }
+  return { rows, shades };
+}
+
+// The grouped-product shape groupByModel() produces for a Promobox model,
+// built directly instead of reused through groupByModel() itself - a custom
+// product has no Promobox /api/Model entry (modelInfo) or /api/Color
+// codebook row for groupByModel()'s own lookups to key off of, and already
+// carries everything needed (one price, an admin-picked category, named
+// colors with their own hex/stock) in a single place.
+function customProductToGroup(product, lang) {
+  const node = getNode(product.nodeId);
+  const stockQty = product.colors.reduce((sum, c) => sum + (c.stockQty || 0), 0);
+  return {
+    model: product.model,
+    name: product.model,
+    code: product.code || null,
+    description: product.description?.[lang] || product.description?.sr || null,
+    minPrice: product.price,
+    maxPrice: product.price,
+    variantIds: product.colors.map((c) => `${product.id}-${c.id}`),
+    image: product.image ? customProductImageUrl(product.image) : null,
+    imageHover: null,
+    stockQty,
+    colors: product.colors.map((c) => ({ id: c.id, name: c.name[lang] || c.name.sr, htmlColor: c.hex })),
+    packageSizes: [],
+    createdAt: product.createdAt,
+    categoryPath: node ? node.path : [],
+    inStock: stockQty > 0,
+    // Lets callers that pick one product to *represent* a broader group
+    // (e.g. the homepage's per-category thumbnail) exclude manually-entered
+    // products from that role on purpose, via getGroupedProducts's
+    // excludeCustom option - they should still appear as normal products
+    // everywhere else (listings, search, their own page).
+    custom: true,
+  };
+}
+
+// Combines the latest Promobox data (promobox* above) with every current
+// custom product into the cached* state the rest of this file (and every
+// exported getter below) actually reads - always recomputed fully from both
+// sources rather than appended to incrementally, so calling this twice in a
+// row (e.g. once after a Promobox refresh, once right after an admin edits a
+// custom product) never duplicates or leaves stale entries behind.
+function rebuildCatalog() {
+  const customProducts = getCustomProducts();
+
+  for (const lang of LANGS) {
+    const customRows = [];
+    const customShades = [];
+    for (const product of customProducts) {
+      const { rows, shades } = customProductToRows(product, lang);
+      customRows.push(...rows);
+      customShades.push(...shades);
+    }
+    cachedProducts[lang] = [...promoboxProducts[lang], ...customRows];
+    cachedGroupedProducts[lang] = [
+      ...promoboxGroupedProducts[lang],
+      ...customProducts.map((p) => customProductToGroup(p, lang)),
+    ];
+    cachedShades[lang] = [...promoboxShades[lang], ...customShades];
+  }
+
+  const stock = new Map(promoboxStockByProduct);
+  for (const product of customProducts) {
+    for (const color of product.colors) {
+      stock.set(`${product.id}-${color.id}`, color.stockQty || 0);
+    }
+  }
+  cachedStockByProduct = stock;
+
+  cachedCategoryTree = buildCategoryTree(cachedGroupedProducts.sr);
+}
+
+// Lets the admin custom-product routes (see server.js) make an add/edit/
+// delete show up on the site immediately, instead of waiting up to 10
+// minutes for the next Promobox refresh to happen to also pick it up.
+export function syncCustomProducts() {
+  rebuildCatalog();
+}
+
 export async function refreshProducts() {
   try {
     const fetched = {};
@@ -372,7 +496,7 @@ export async function refreshProducts() {
     for (const row of stock) {
       stockByProduct.set(row.ProductId, (stockByProduct.get(row.ProductId) || 0) + row.Qty);
     }
-    cachedStockByProduct = stockByProduct;
+    promoboxStockByProduct = stockByProduct;
 
     for (const lang of LANGS) {
       const { raw, colors, models, shades } = fetched[lang];
@@ -398,13 +522,13 @@ export async function refreshProducts() {
       // this, two separate API calls (one per culture) can return their rows
       // in different order, making the same product show e.g. a blue variant's
       // name in Serbian but a black variant's name in English.
-      cachedProducts[lang] = raw.map(stripWholesalePrice).sort((a, b) => a.Id.localeCompare(b.Id));
-      cachedGroupedProducts[lang] = groupByModel(cachedProducts[lang], modelInfo, stockByProduct, colorInfo);
+      promoboxProducts[lang] = raw.map(stripWholesalePrice).sort((a, b) => a.Id.localeCompare(b.Id));
+      promoboxGroupedProducts[lang] = groupByModel(promoboxProducts[lang], modelInfo, stockByProduct, colorInfo);
       cachedColors[lang] = colors;
-      cachedShades[lang] = shades;
+      promoboxShades[lang] = shades;
     }
 
-    cachedCategoryTree = buildCategoryTree(cachedGroupedProducts.sr);
+    rebuildCatalog();
 
     const unmapped = getUnmappedCombos();
     if (unmapped.length > 0) {

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { BACKEND_URL, RECAPTCHA_SITE_KEY } from '../config'
 import AdsManager from './AdsManager'
+import CustomProductsManager from './CustomProductsManager'
 
 // Only used when "Ostani prijavljen" is checked at login - otherwise the
 // token stays in plain React state (see the note on Admin() below). Scoped
@@ -417,13 +418,22 @@ function Admin() {
           >
             Narudžbine
           </button>
+          <button
+            type="button"
+            className={`admin-tab ${view === 'products' ? 'active' : ''}`}
+            onClick={() => changeView('products')}
+          >
+            Proizvodi
+          </button>
         </nav>
         <button type="button" className="admin-logout" onClick={handleLogout}>
           Odjavi se
         </button>
       </div>
 
-      {view === 'orders' ? (
+      {view === 'products' ? (
+        <CustomProductsManager token={token} forceLogout={forceLogout} />
+      ) : view === 'orders' ? (
         <div className="admin-card admin-orders-card">
           <div className="admin-orders-header">
             <h2>Narudžbine</h2>

@@ -1,11 +1,13 @@
 import 'dotenv/config';
 import crypto from 'crypto';
+import fs from 'fs';
 import path from 'path';
 import express from 'express';
 import cors from 'cors';
 import multer from 'multer';
 import morgan from 'morgan';
-import { getGroupedProducts, getCategoryTree, getPackageSizes, getDiverseNewest, getRandomRows, getSuggestions, getSimilarProducts, getSiblings, resolveModelToId, getShadeInfo, getColorInfo, getStockQty, getProducts, stripWholesalePrice, refreshProducts, startProductCache } from './productCache.js';
+import sharp from 'sharp';
+import { getGroupedProducts, getCategoryTree, getPackageSizes, getDiverseNewest, getRandomRows, getSuggestions, getSimilarProducts, getSiblings, resolveModelToId, getShadeInfo, getColorInfo, getStockQty, getProducts, stripWholesalePrice, refreshProducts, startProductCache, syncCustomProducts } from './productCache.js';
 import { getProductDetail } from './promobox.js';
 import { getNode } from './categoryTree.js';
 import { generateOrderNumber, sendOrderEmails, sendContactEmail, SELLER } from './email.js';
@@ -14,6 +16,7 @@ import { getDeliveryCost, getDeliveryTiers } from './delivery.js';
 import { checkPassword, createSession, destroySession, requireAdmin } from './adminAuth.js';
 import { getAds, addAd, removeAd, updateAdLink, AD_IMAGES_DIR } from './ads.js';
 import { getOrders, addOrder, removeOrder, removeOrders, getOrder, updateOrder } from './orders.js';
+import { getCustomProducts, getCustomProduct, isModelTaken, addCustomProduct, updateCustomProduct, removeCustomProduct, CUSTOM_PRODUCT_IMAGES_DIR } from './customProducts.js';
 import { buildPaymentFields, verifyResponseHash, capturePayment, voidPayment, refundPayment, nestpayConfig } from './nestpay.js';
 
 const app = express();
@@ -29,6 +32,7 @@ app.use(morgan('combined'));
 app.use(cors({ origin: process.env.FRONTEND_ORIGIN || 'http://localhost:5173' }));
 app.use(express.json());
 app.use('/uploads/ads', express.static(AD_IMAGES_DIR));
+app.use('/uploads/custom-products', express.static(CUSTOM_PRODUCT_IMAGES_DIR));
 
 app.get('/api/health', (req, res) => {
   res.json({ status: 'ok' });
@@ -303,6 +307,157 @@ app.delete('/api/admin/ads/mobile/:id', requireAdmin, (req, res) => {
   res.json(adsResponse('mobile'));
 });
 
+const customProductUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 8 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    if (!file.mimetype.startsWith('image/')) return cb(new Error('Unsupported image type'));
+    cb(null, true);
+  },
+});
+
+// Custom products never go through Promobox's own CDN, so nothing resizes/
+// compresses their photos the way every other product's image already is -
+// without this, a straight-off-the-phone upload here could repeat the exact
+// multi-megabyte-per-view bandwidth problem the homepage ad banners caused.
+async function saveCustomProductImage(buffer) {
+  const filename = `${crypto.randomUUID()}.webp`;
+  const resized = await sharp(buffer).resize({ width: 1200, withoutEnlargement: true }).webp({ quality: 80 }).toBuffer();
+  fs.writeFileSync(path.join(CUSTOM_PRODUCT_IMAGES_DIR, filename), resized);
+  return filename;
+}
+
+function deleteCustomProductImage(filename) {
+  if (!filename) return;
+  try {
+    fs.unlinkSync(path.join(CUSTOM_PRODUCT_IMAGES_DIR, filename));
+  } catch {
+    // Already gone - nothing to clean up.
+  }
+}
+
+// A color's id becomes half of its SKU-like variant id (`${productId}-${colorId}`,
+// see productCache.js's customProductToRows) - alphanumeric-only so that
+// splitting a variant id back into product id + color id by its last "-" is
+// never ambiguous, since the custom product's own id already contains
+// several dashes of its own (it's "custom-" plus a UUID).
+function sanitizeColorId(raw) {
+  const cleaned = String(raw ?? '').replace(/[^a-zA-Z0-9]/g, '');
+  return cleaned || crypto.randomUUID().replace(/-/g, '');
+}
+
+// Shared by create and edit - returns { error } or { data }, never partially
+// validates (every field is checked before any of it is used), so a bad
+// submission can't leave a half-updated product behind.
+function parseCustomProductFields(body, existingId = null) {
+  const model = String(body.model || '').trim();
+  if (!model) return { error: 'Naziv proizvoda je obavezan.' };
+  if (isModelTaken(model, existingId)) return { error: 'Proizvod sa ovim nazivom već postoji.' };
+
+  const price = Number(body.price);
+  if (!Number.isFinite(price) || price <= 0) return { error: 'Nevažeća cena.' };
+
+  const weight = body.weight !== undefined && body.weight !== '' ? Number(body.weight) : 0;
+  if (!Number.isFinite(weight) || weight < 0) return { error: 'Nevažeća težina.' };
+
+  const node = getNode(body.nodeId);
+  if (!node) return { error: 'Nevažeća kategorija.' };
+
+  let colors;
+  try {
+    colors = JSON.parse(body.colors || '[]');
+  } catch {
+    return { error: 'Nevažeći podaci o bojama.' };
+  }
+  if (!Array.isArray(colors) || colors.length === 0) {
+    return { error: 'Dodajte bar jednu boju.' };
+  }
+  const cleanColors = [];
+  for (const c of colors) {
+    const nameSr = String(c?.name?.sr || '').trim();
+    if (!nameSr) return { error: 'Svaka boja mora imati naziv.' };
+    const stockQty = Number(c?.stockQty);
+    if (!Number.isInteger(stockQty) || stockQty < 0) return { error: 'Nevažeća količina na stanju.' };
+    const hex = /^#[0-9a-fA-F]{6}$/.test(c?.hex || '') ? c.hex : '#cccccc';
+    cleanColors.push({
+      id: sanitizeColorId(c?.id),
+      name: { sr: nameSr, en: String(c?.name?.en || '').trim() || nameSr },
+      hex,
+      stockQty,
+    });
+  }
+
+  return {
+    data: {
+      model,
+      nodeId: body.nodeId,
+      description: {
+        sr: String(body.description_sr || '').trim(),
+        en: String(body.description_en || '').trim(),
+      },
+      price,
+      weight,
+      colors: cleanColors,
+    },
+  };
+}
+
+app.get('/api/admin/custom-products', requireAdmin, (req, res) => {
+  res.json({ items: getCustomProducts() });
+});
+
+app.post('/api/admin/custom-products', requireAdmin, (req, res) => {
+  customProductUpload.single('image')(req, res, async (err) => {
+    if (err) return res.status(400).json({ error: err.message });
+
+    const { error, data } = parseCustomProductFields(req.body);
+    if (error) return res.status(400).json({ error });
+
+    const image = req.file ? await saveCustomProductImage(req.file.buffer) : null;
+    // A short, stable display code - same role Promobox's own ProductIdView
+    // plays (shown under the title, next to the color name) - generated
+    // once here rather than ever showing the product's own internal id
+    // (which is a UUID, not meant to be customer-facing).
+    const code = String(Math.floor(100000 + Math.random() * 900000));
+    addCustomProduct({ ...data, code, image });
+    syncCustomProducts();
+    res.json({ items: getCustomProducts() });
+  });
+});
+
+app.put('/api/admin/custom-products/:id', requireAdmin, (req, res) => {
+  customProductUpload.single('image')(req, res, async (err) => {
+    if (err) return res.status(400).json({ error: err.message });
+
+    const existing = getCustomProduct(req.params.id);
+    if (!existing) return res.status(404).json({ error: 'Proizvod nije pronađen.' });
+
+    const { error, data } = parseCustomProductFields(req.body, req.params.id);
+    if (error) return res.status(400).json({ error });
+
+    let image = existing.image;
+    if (req.file) {
+      image = await saveCustomProductImage(req.file.buffer);
+      deleteCustomProductImage(existing.image);
+    } else if (req.body.removeImage === '1') {
+      deleteCustomProductImage(existing.image);
+      image = null;
+    }
+
+    updateCustomProduct(req.params.id, { ...data, image });
+    syncCustomProducts();
+    res.json({ items: getCustomProducts() });
+  });
+});
+
+app.delete('/api/admin/custom-products/:id', requireAdmin, (req, res) => {
+  const existing = getCustomProduct(req.params.id);
+  if (existing) deleteCustomProductImage(existing.image);
+  removeCustomProduct(req.params.id);
+  syncCustomProducts();
+  res.json({ items: getCustomProducts() });
+});
+
 app.get('/api/categories', (req, res) => {
   const lang = req.query.lang === 'en' ? 'en' : 'sr';
   const localize = (nodes) =>
@@ -347,7 +502,7 @@ app.get('/api/categories/featured', (req, res) => {
 
   const items = mains
     .map((node) => {
-      const [thumb] = getGroupedProducts({ lang, nodeId: node.id, inStock: true, sort: 'date_desc' });
+      const [thumb] = getGroupedProducts({ lang, nodeId: node.id, inStock: true, sort: 'date_desc', excludeCustom: true });
       return thumb ? { id: node.id, name: lang === 'en' ? node.nameEn : node.name, count: node.count, image: thumb.image } : null;
     })
     .filter(Boolean);
@@ -476,14 +631,55 @@ app.get('/api/products/resolve/:model', (req, res) => {
   res.json({ id });
 });
 
+// A custom product's own detail response, built straight from its stored
+// record instead of Promobox's /api/Product endpoint (which has never heard
+// of it) - shaped to match exactly what the frontend's product page reads
+// off a real product's response. `variants`/color lookups aren't built here
+// since the route below already builds those the same way for every
+// product, straight from the merged cache (see productCache.js).
+function buildCustomProductDetail(variantId, lang) {
+  const dashIndex = variantId.lastIndexOf('-');
+  const product = getCustomProduct(variantId.slice(0, dashIndex));
+  if (!product) return null;
+  const color = product.colors.find((c) => c.id === variantId.slice(dashIndex + 1));
+  if (!color) return null;
+
+  // Self-heals any product added before display codes existed, rather than
+  // requiring it to be deleted and re-added.
+  if (!product.code) {
+    product.code = String(Math.floor(100000 + Math.random() * 900000));
+    updateCustomProduct(product.id, { code: product.code });
+    syncCustomProducts();
+  }
+
+  const colorName = color.name[lang] || color.name.sr;
+  const publicBackendUrl = process.env.PUBLIC_BACKEND_URL || `http://localhost:${PORT}`;
+  const imageUrl = product.image ? `${publicBackendUrl}/uploads/custom-products/${product.image}` : '';
+
+  return {
+    Id: variantId,
+    ProductIdView: product.code || variantId,
+    Model: { Name: product.model, Description2: product.description?.[lang] || product.description?.sr || '' },
+    Shade: { Id: color.id, Name: colorName },
+    Color: { Name: colorName },
+    Price: product.price,
+    Specifications: [],
+    Images: imageUrl ? [{ No: 1, Image: imageUrl }] : [],
+    videoUrl: null,
+    videoAspectPercent: null,
+    Name: product.model,
+  };
+}
+
 app.get('/api/products/:id', async (req, res) => {
   const lang = req.query.lang === 'en' ? 'en' : 'sr';
-  try {
-    const detail = stripWholesalePrice(await getProductDetail(req.params.id, lang));
-    // Grouped by Shade rather than the broader Color field - several distinct
-    // shades (e.g. "Plava" and "Rojal plava") can share one Color code, which
-    // would otherwise merge visually different variants into a single swatch.
-    const variants = getSiblings(req.params.id, lang).map((p) => {
+  // Grouped by Shade rather than the broader Color field - several distinct
+  // shades (e.g. "Plava" and "Rojal plava") can share one Color code, which
+  // would otherwise merge visually different variants into a single swatch.
+  // Already works unchanged for a custom product's colors too, since those
+  // are merged into the same cache this reads (see productCache.js).
+  const buildVariants = () =>
+    getSiblings(req.params.id, lang).map((p) => {
       const shadeInfo = getShadeInfo(p.Shade, lang);
       return {
         id: p.Id,
@@ -496,6 +692,16 @@ app.get('/api/products/:id', async (req, res) => {
         stockQty: getStockQty(p.Id),
       };
     });
+
+  if (req.params.id.startsWith('custom-')) {
+    const detail = buildCustomProductDetail(req.params.id, lang);
+    if (!detail) return res.status(404).json({ error: 'Not found' });
+    return res.json({ ...detail, variants: buildVariants() });
+  }
+
+  try {
+    const detail = stripWholesalePrice(await getProductDetail(req.params.id, lang));
+    const variants = buildVariants();
     const { specifications, videoUrl, videoAspectPercent } = extractVideo(buildSpecifications(detail, lang));
     res.json({ ...detail, variants, Specifications: specifications, videoUrl, videoAspectPercent });
   } catch (err) {
