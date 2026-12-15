@@ -7,8 +7,12 @@ function randomColorId() {
   return Math.random().toString(36).slice(2, 10)
 }
 
+function emptySize() {
+  return { id: randomColorId(), label: '', stockQty: '0' }
+}
+
 function emptyColor() {
-  return { id: randomColorId(), nameSr: '', nameEn: '', hex: DEFAULT_COLOR_HEX, stockQty: '0' }
+  return { id: randomColorId(), nameSr: '', nameEn: '', hex: DEFAULT_COLOR_HEX, sizes: [emptySize()] }
 }
 
 function emptyForm() {
@@ -20,6 +24,7 @@ function emptyForm() {
     priceCurrency: 'EUR',
     weight: '',
     nodeId: '',
+    hasSizes: false,
     colors: [emptyColor()],
   }
 }
@@ -117,12 +122,13 @@ function CustomProductsManager({ token, forceLogout }) {
       priceCurrency: 'EUR',
       weight: product.weight ? String(product.weight) : '',
       nodeId: product.nodeId,
+      hasSizes: !!product.hasSizes,
       colors: product.colors.map((c) => ({
         id: c.id,
         nameSr: c.name.sr,
         nameEn: c.name.en,
         hex: c.hex,
-        stockQty: String(c.stockQty),
+        sizes: c.sizes.map((s) => ({ id: s.id, label: s.label, stockQty: String(s.stockQty) })),
       })),
     })
     setSelectedFile(null)
@@ -163,6 +169,47 @@ function CustomProductsManager({ token, forceLogout }) {
     setForm((f) => (f.colors.length <= 1 ? f : { ...f, colors: f.colors.filter((_, i) => i !== index) }))
   }
 
+  function updateColorSize(colorIndex, sizeIndex, patch) {
+    setForm((f) => ({
+      ...f,
+      colors: f.colors.map((c, i) =>
+        i === colorIndex ? { ...c, sizes: c.sizes.map((s, j) => (j === sizeIndex ? { ...s, ...patch } : s)) } : c,
+      ),
+    }))
+  }
+
+  function addSizeToColor(colorIndex) {
+    setForm((f) => ({
+      ...f,
+      colors: f.colors.map((c, i) => (i === colorIndex ? { ...c, sizes: [...c.sizes, emptySize()] } : c)),
+    }))
+  }
+
+  function removeSizeFromColor(colorIndex, sizeIndex) {
+    setForm((f) => ({
+      ...f,
+      colors: f.colors.map((c, i) => {
+        if (i !== colorIndex || c.sizes.length <= 1) return c
+        return { ...c, sizes: c.sizes.filter((_, j) => j !== sizeIndex) }
+      }),
+    }))
+  }
+
+  // Toggling off collapses every color back down to its one total-stock
+  // entry instead of just discarding the size breakdown, so switching the
+  // checkbox off and back on by mistake doesn't silently lose stock counts.
+  function toggleHasSizes() {
+    setForm((f) => {
+      const nextHasSizes = !f.hasSizes
+      if (nextHasSizes) return { ...f, hasSizes: nextHasSizes }
+      const colors = f.colors.map((c) => {
+        const total = c.sizes.reduce((sum, s) => sum + (Number(s.stockQty) || 0), 0)
+        return { ...c, sizes: [{ id: randomColorId(), label: '', stockQty: String(total) }] }
+      })
+      return { ...f, hasSizes: nextHasSizes, colors }
+    })
+  }
+
   function handleFileSelect(e) {
     const file = e.target.files?.[0] || null
     setSelectedFile(file)
@@ -182,6 +229,7 @@ function CustomProductsManager({ token, forceLogout }) {
       formData.append('price', String(priceEur))
       formData.append('weight', form.weight)
       formData.append('nodeId', form.nodeId)
+      formData.append('hasSizes', form.hasSizes ? '1' : '0')
       formData.append(
         'colors',
         JSON.stringify(
@@ -189,7 +237,7 @@ function CustomProductsManager({ token, forceLogout }) {
             id: c.id,
             name: { sr: c.nameSr.trim(), en: c.nameEn.trim() },
             hex: c.hex,
-            stockQty: c.stockQty,
+            sizes: c.sizes.map((s) => ({ id: s.id, label: s.label.trim(), stockQty: s.stockQty })),
           })),
         ),
       )
@@ -374,42 +422,88 @@ function CustomProductsManager({ token, forceLogout }) {
           </div>
         )}
 
+        <label className="admin-products-has-sizes">
+          <input type="checkbox" checked={form.hasSizes} onChange={toggleHasSizes} />
+          Proizvod ima različite veličine (npr. S/M/L)
+        </label>
+
         <div className="admin-products-colors">
           <span className="form-field-label">Boje</span>
           {form.colors.map((color, i) => (
-            <div key={color.id} className="admin-products-color-row">
-              <input type="color" value={color.hex} onChange={(e) => updateColor(i, { hex: e.target.value })} />
-              <input
-                type="text"
-                placeholder="Naziv (sr)"
-                value={color.nameSr}
-                onChange={(e) => updateColor(i, { nameSr: e.target.value })}
-                required
-              />
-              <input
-                type="text"
-                placeholder="Naziv (en)"
-                value={color.nameEn}
-                onChange={(e) => updateColor(i, { nameEn: e.target.value })}
-              />
-              <input
-                type="number"
-                min="0"
-                step="1"
-                placeholder="Na stanju"
-                value={color.stockQty}
-                onChange={(e) => updateColor(i, { stockQty: e.target.value })}
-                required
-              />
-              <button
-                type="button"
-                className="admin-products-color-remove"
-                onClick={() => removeColor(i)}
-                disabled={form.colors.length <= 1}
-                aria-label="Ukloni boju"
-              >
-                ×
-              </button>
+            <div key={color.id} className="admin-products-color-group">
+              <div className={`admin-products-color-row ${form.hasSizes ? 'has-sizes' : ''}`}>
+                <input type="color" value={color.hex} onChange={(e) => updateColor(i, { hex: e.target.value })} />
+                <input
+                  type="text"
+                  placeholder="Naziv (sr)"
+                  value={color.nameSr}
+                  onChange={(e) => updateColor(i, { nameSr: e.target.value })}
+                  required
+                />
+                <input
+                  type="text"
+                  placeholder="Naziv (en)"
+                  value={color.nameEn}
+                  onChange={(e) => updateColor(i, { nameEn: e.target.value })}
+                />
+                {!form.hasSizes && (
+                  <input
+                    type="number"
+                    min="0"
+                    step="1"
+                    placeholder="Na stanju"
+                    value={color.sizes[0].stockQty}
+                    onChange={(e) => updateColorSize(i, 0, { stockQty: e.target.value })}
+                    required
+                  />
+                )}
+                <button
+                  type="button"
+                  className="admin-products-color-remove"
+                  onClick={() => removeColor(i)}
+                  disabled={form.colors.length <= 1}
+                  aria-label="Ukloni boju"
+                >
+                  ×
+                </button>
+              </div>
+
+              {form.hasSizes && (
+                <div className="admin-products-sizes">
+                  {color.sizes.map((size, si) => (
+                    <div key={size.id} className="admin-products-size-row">
+                      <input
+                        type="text"
+                        placeholder="Veličina (npr. M)"
+                        value={size.label}
+                        onChange={(e) => updateColorSize(i, si, { label: e.target.value })}
+                        required
+                      />
+                      <input
+                        type="number"
+                        min="0"
+                        step="1"
+                        placeholder="Na stanju"
+                        value={size.stockQty}
+                        onChange={(e) => updateColorSize(i, si, { stockQty: e.target.value })}
+                        required
+                      />
+                      <button
+                        type="button"
+                        className="admin-products-color-remove"
+                        onClick={() => removeSizeFromColor(i, si)}
+                        disabled={color.sizes.length <= 1}
+                        aria-label="Ukloni veličinu"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                  <button type="button" className="admin-orders-action" onClick={() => addSizeToColor(i)}>
+                    + Dodaj veličinu
+                  </button>
+                </div>
+              )}
             </div>
           ))}
           <button type="button" className="admin-orders-action" onClick={addColor}>
@@ -455,7 +549,8 @@ function CustomProductsManager({ token, forceLogout }) {
                 <div className="admin-products-item-info">
                   <strong>{p.model}</strong>
                   <span className="admin-hint">
-                    {p.price} EUR · {p.colors.reduce((sum, c) => sum + c.stockQty, 0)} kom na stanju
+                    {p.price} EUR ·{' '}
+                    {p.colors.reduce((sum, c) => sum + c.sizes.reduce((s, sz) => s + sz.stockQty, 0), 0)} kom na stanju
                   </span>
                 </div>
               </a>

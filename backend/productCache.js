@@ -382,19 +382,26 @@ function customProductToRows(product, lang) {
   const rows = [];
   const shades = [];
   for (const color of product.colors) {
-    const id = `${product.id}-${color.id}`;
-    rows.push({
-      Id: id,
-      Model: product.model,
-      Name: product.model,
-      Price: product.price,
-      Weight: product.weight || 0,
-      Color: color.id,
-      Shade: color.id,
-      CommercialPackage: 1,
-      Created: product.createdAt,
-    });
     shades.push({ Id: color.id, Name: color.name[lang] || color.name.sr, HtmlColor: color.hex });
+    // Every color always carries at least one size entry, even when the
+    // product doesn't have sizes (a single one with an empty label) - that
+    // entry's own `Size` field below is left undefined in that case, so the
+    // existing size-dropdown logic (which only shows sizes it actually sees
+    // on a variant) just never renders one, with no special-casing needed.
+    for (const size of color.sizes) {
+      rows.push({
+        Id: `${product.id}-${color.id}-${size.id}`,
+        Model: product.model,
+        Name: product.model,
+        Price: product.price,
+        Weight: product.weight || 0,
+        Color: color.id,
+        Shade: color.id,
+        Size: product.hasSizes ? size.label : undefined,
+        CommercialPackage: 1,
+        Created: product.createdAt,
+      });
+    }
   }
   return { rows, shades };
 }
@@ -407,7 +414,10 @@ function customProductToRows(product, lang) {
 // colors with their own hex/stock) in a single place.
 function customProductToGroup(product, lang) {
   const node = getNode(product.nodeId);
-  const stockQty = product.colors.reduce((sum, c) => sum + (c.stockQty || 0), 0);
+  const stockQty = product.colors.reduce(
+    (sum, c) => sum + c.sizes.reduce((s, sz) => s + (sz.stockQty || 0), 0),
+    0,
+  );
   return {
     model: product.model,
     name: product.model,
@@ -415,7 +425,7 @@ function customProductToGroup(product, lang) {
     description: product.description?.[lang] || product.description?.sr || null,
     minPrice: product.price,
     maxPrice: product.price,
-    variantIds: product.colors.map((c) => `${product.id}-${c.id}`),
+    variantIds: product.colors.flatMap((c) => c.sizes.map((sz) => `${product.id}-${c.id}-${sz.id}`)),
     image: product.image ? customProductImageUrl(product.image) : null,
     imageHover: null,
     stockQty,
@@ -461,7 +471,9 @@ function rebuildCatalog() {
   const stock = new Map(promoboxStockByProduct);
   for (const product of customProducts) {
     for (const color of product.colors) {
-      stock.set(`${product.id}-${color.id}`, color.stockQty || 0);
+      for (const size of color.sizes) {
+        stock.set(`${product.id}-${color.id}-${size.id}`, size.stockQty || 0);
+      }
     }
   }
   cachedStockByProduct = stock;

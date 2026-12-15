@@ -363,6 +363,8 @@ function parseCustomProductFields(body, existingId = null) {
   const node = getNode(body.nodeId);
   if (!node) return { error: 'Nevažeća kategorija.' };
 
+  const hasSizes = body.hasSizes === '1';
+
   let colors;
   try {
     colors = JSON.parse(body.colors || '[]');
@@ -376,14 +378,28 @@ function parseCustomProductFields(body, existingId = null) {
   for (const c of colors) {
     const nameSr = String(c?.name?.sr || '').trim();
     if (!nameSr) return { error: 'Svaka boja mora imati naziv.' };
-    const stockQty = Number(c?.stockQty);
-    if (!Number.isInteger(stockQty) || stockQty < 0) return { error: 'Nevažeća količina na stanju.' };
     const hex = /^#[0-9a-fA-F]{6}$/.test(c?.hex || '') ? c.hex : '#cccccc';
+
+    // Every color always has at least one size entry, even when the product
+    // itself doesn't have sizes - in that case it's a single entry with no
+    // label, carrying that color's one stock number.
+    if (!Array.isArray(c?.sizes) || c.sizes.length === 0) {
+      return { error: 'Svaka boja mora imati bar jednu veličinu/količinu.' };
+    }
+    const cleanSizes = [];
+    for (const s of c.sizes) {
+      const stockQty = Number(s?.stockQty);
+      if (!Number.isInteger(stockQty) || stockQty < 0) return { error: 'Nevažeća količina na stanju.' };
+      const label = String(s?.label || '').trim();
+      if (hasSizes && !label) return { error: 'Svaka veličina mora imati naziv.' };
+      cleanSizes.push({ id: sanitizeColorId(s?.id), label, stockQty });
+    }
+
     cleanColors.push({
       id: sanitizeColorId(c?.id),
       name: { sr: nameSr, en: String(c?.name?.en || '').trim() || nameSr },
       hex,
-      stockQty,
+      sizes: cleanSizes,
     });
   }
 
@@ -397,6 +413,7 @@ function parseCustomProductFields(body, existingId = null) {
       },
       price,
       weight,
+      hasSizes,
       colors: cleanColors,
     },
   };
@@ -638,11 +655,20 @@ app.get('/api/products/resolve/:model', (req, res) => {
 // since the route below already builds those the same way for every
 // product, straight from the merged cache (see productCache.js).
 function buildCustomProductDetail(variantId, lang) {
-  const dashIndex = variantId.lastIndexOf('-');
-  const product = getCustomProduct(variantId.slice(0, dashIndex));
+  // `${productId}-${colorId}-${sizeId}` - colorId/sizeId are both guaranteed
+  // alphanumeric-only (see sanitizeColorId), so splitting off the last two
+  // dash-separated segments is unambiguous no matter how many dashes the
+  // product's own id (a UUID) contains.
+  const lastDash = variantId.lastIndexOf('-');
+  const sizeId = variantId.slice(lastDash + 1);
+  const rest = variantId.slice(0, lastDash);
+  const secondLastDash = rest.lastIndexOf('-');
+  const product = getCustomProduct(rest.slice(0, secondLastDash));
   if (!product) return null;
-  const color = product.colors.find((c) => c.id === variantId.slice(dashIndex + 1));
+  const color = product.colors.find((c) => c.id === rest.slice(secondLastDash + 1));
   if (!color) return null;
+  const size = color.sizes.find((s) => s.id === sizeId);
+  if (!size) return null;
 
   // Self-heals any product added before display codes existed, rather than
   // requiring it to be deleted and re-added.
@@ -662,6 +688,7 @@ function buildCustomProductDetail(variantId, lang) {
     Model: { Name: product.model, Description2: product.description?.[lang] || product.description?.sr || '' },
     Shade: { Id: color.id, Name: colorName },
     Color: { Name: colorName },
+    Size: product.hasSizes ? { Id: size.label } : undefined,
     Price: product.price,
     Specifications: [],
     Images: imageUrl ? [{ No: 1, Image: imageUrl }] : [],
