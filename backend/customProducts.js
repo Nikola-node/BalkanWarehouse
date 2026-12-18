@@ -10,9 +10,28 @@ const CUSTOM_PRODUCTS_FILE = path.join(DATA_DIR, 'custom-products.json');
 
 fs.mkdirSync(CUSTOM_PRODUCT_IMAGES_DIR, { recursive: true });
 
+// Products saved before the per-color sizes feature have `color.stockQty`
+// instead of `color.sizes` - normalized here so old data keeps working
+// instead of crashing every refresh (productCache.js assumes `sizes` always
+// exists).
+function migrateColor(color) {
+  if (Array.isArray(color.sizes)) return color;
+  const { stockQty, ...rest } = color;
+  return { ...rest, sizes: [{ id: 'default', label: '', stockQty: stockQty || 0 }] };
+}
+
+function migrateProduct(product) {
+  return {
+    ...product,
+    hasSizes: !!product.hasSizes,
+    colors: (product.colors || []).map(migrateColor),
+  };
+}
+
 function load() {
   try {
-    return JSON.parse(fs.readFileSync(CUSTOM_PRODUCTS_FILE, 'utf-8'));
+    const raw = JSON.parse(fs.readFileSync(CUSTOM_PRODUCTS_FILE, 'utf-8'));
+    return raw.map(migrateProduct);
   } catch {
     return [];
   }
